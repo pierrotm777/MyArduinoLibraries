@@ -40,21 +40,31 @@ enum {
     CRSF_FRAME_ATTITUDE_PAYLOAD_SIZE = 6,
 };
 
+//voir ici pour les ajouts https://github.com/wimalopaan/wmucpp/blob/master/boards/rcsupersimplemultiswitch/crsf.h
 typedef enum
 {
     CRSF_FRAMETYPE_GPS = 0x02,
+	//GpsTime{0x03};
+	//GpsExtended{0x06};
 	CRSF_FRAMETYPE_VARIO = 0x07,								   
     CRSF_FRAMETYPE_BATTERY_SENSOR = 0x08,
 	CRSF_FRAMETYPE_BARO_ALTITUDE = 0x09,
     CRSF_FRAMETYPE_AIRSPEED = 0x0A,
+	//HeartBeat{0x0b};
     CRSF_FRAMETYPE_RPM = 0x0C,
     CRSF_FRAMETYPE_TEMP = 0x0D,
     CRSF_FRAMETYPE_CELLS = 0x0E,
     CRSF_FRAMETYPE_OPENTX_SYNC = 0x10,
     CRSF_FRAMETYPE_LINK_STATISTICS = 0x14,
     CRSF_FRAMETYPE_RC_CHANNELS_PACKED = 0x16,
+	//SubsetChannels{0x17};
+	//ChannelsPacket{0x18};
+	//LinkStatsRx{0x1c};
+	//LinkStatsTx{0x1d};
     CRSF_FRAMETYPE_ATTITUDE = 0x1E,
+	//MavLinkFC{0x1f};
     CRSF_FRAMETYPE_FLIGHT_MODE = 0x21,
+	//EspNow{0x22};
     // Extended Header Frames, range: 0x28 to 0x96
     CRSF_FRAMETYPE_DEVICE_PING = 0x28,
     CRSF_FRAMETYPE_DEVICE_INFO = 0x29,
@@ -63,10 +73,37 @@ typedef enum
     CRSF_FRAMETYPE_PARAMETER_WRITE = 0x2D,
     CRSF_FRAMETYPE_COMMAND = 0x32,
     CRSF_FRAMETYPE_RADIO_ID = 0x3A,
+	
+	//Custom1{0x40}; // pack type / instance-nr in payload
+	//Custom2{0x41}; // pack type / instance-nr in payload
+	//Custom3{0x42}; // pack type / instance-nr in payload
+	//Custom4{0x43}; // pack type / instance-nr in payload
+	//Temp1{0x48};
+	//Temp2{0x49};
+	//Temp3{0x4a};
+	//Temp4{0x4b};
+	////Rpm1{0x78};
+	//Rpm1{0x4c};
+	//Rpm2{0x4d};
+	//Rpm3{0x4e};
+	//Rpm4{0x4f};
+
+	//Diy1{0x50};
+	//Diy2{0x51};
+	//Diy3{0x52};
+	//Diy4{0x53};
+
+	//KissReq{0x78};
+	//KissResp{0x79};
+
     // MSP commands
     CRSF_FRAMETYPE_MSP_REQ = 0x7A,   // response request using msp sequence as command
     CRSF_FRAMETYPE_MSP_RESP = 0x7B,  // reply with 58 byte chunked binary
     CRSF_FRAMETYPE_MSP_WRITE = 0x7C, // write with 8 byte chunked binary (OpenTX outbound telemetry buffer limit)
+	
+	//DisplayPort{0x7d};
+	//PassThru{0x7f};
+	//ArduPilot{0x80};
 } crsf_frame_type_e;
 
 typedef enum
@@ -226,6 +263,10 @@ typedef struct crsfPayloadLinkstatistics_s
 #define CRSF_to_US(crsf)    ((crsf) * 5 / 8 + (1500 - 620))
 
 #if !defined(__linux__)
+// Some ESP32 components (notably NimBLE) already provide htobeXX/beXXtoh as
+// macros. Only provide the local CRSF fallbacks when the platform has not
+// defined them, otherwise a macro/function-name collision breaks compilation.
+#ifndef htobe16
 static inline uint16_t htobe16(uint16_t val)
 {
 #if (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -234,7 +275,9 @@ static inline uint16_t htobe16(uint16_t val)
     return __builtin_bswap16(val);
 #endif
 }
+#endif
 
+#ifndef be16toh
 static inline uint16_t be16toh(uint16_t val)
 {
 #if (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -243,7 +286,9 @@ static inline uint16_t be16toh(uint16_t val)
     return __builtin_bswap16(val);
 #endif
 }
+#endif
 
+#ifndef htobe32
 static inline uint32_t htobe32(uint32_t val)
 {
 #if (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -252,7 +297,9 @@ static inline uint32_t htobe32(uint32_t val)
     return __builtin_bswap32(val);
 #endif
 }
+#endif
 
+#ifndef be32toh
 static inline uint32_t be32toh(uint32_t val)
 {
 #if (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -261,10 +308,13 @@ static inline uint32_t be32toh(uint32_t val)
     return __builtin_bswap32(val);
 #endif
 }
+#endif
 
+#ifndef htobe24
 static inline int htobe24(int val)
 {
     return htobe32(val) >> 8;
 }
+#endif
 
 #endif

@@ -46,7 +46,9 @@ void RculCrsfSerial::begin(uint32_t baud)
     if (baud != 0)
         _port.begin(baud);
     else
+#if !defined(ESP32)
         _port.begin(_baud);
+#endif
 	_Synchro  = 0;
 }
 
@@ -103,7 +105,6 @@ void RculCrsfSerial::handleByteReceived()
 
             else if (_rxBufPos >= (len + 2))
             {
-				_Synchro  = 0xFF; /* Synchro RCUL detected */
                 uint8_t inCrc = _rxBuf[2 + len - 1];
                 uint8_t crc = _crc.calc(&_rxBuf[2], len - 1);
                 if (crc == inCrc)
@@ -200,6 +201,11 @@ void RculCrsfSerial::packetChannelsPacked(const crsf_header_t *p)
         bitsInScratch -= CRSF_BITS_PER_CHANNEL;
     }
 
+    // RCUL synchronisation represents a fresh RC servo frame, not merely any
+    // valid CRSF telemetry packet. CRC has already been validated before this
+    // handler is called.
+    _Synchro = 0xFF;
+
     if (!_linkIsUp && onLinkUp)
         onLinkUp();
     _linkIsUp = true;
@@ -295,7 +301,7 @@ void RculCrsfSerial::queuePacketChannels()
         uint32_t crsfVal = US_to_CRSF(_channels[ch]);
         scratch |= crsfVal << bitsInScratch;
         bitsInScratch += CRSF_BITS_PER_CHANNEL;
-        while (bitsInScratch > 8)
+        while (bitsInScratch >= 8)
         {
             *pbuf++ = scratch;
             scratch >>= 8;
