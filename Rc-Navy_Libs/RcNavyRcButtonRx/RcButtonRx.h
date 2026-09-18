@@ -46,6 +46,7 @@ En cas de perte de signal, toutes les commandes sont mises à 0 apres 2 secondes
 #endif
 #if defined(ARDUINO_ARCH_ESP32)
 #include <EEPROM.h>
+#include <Preferences.h>
 #endif
 
 /* vvv Library configuration vvv */
@@ -53,10 +54,22 @@ En cas de perte de signal, toutes les commandes sont mises à 0 apres 2 secondes
 #define RC_BUTTON_RX_ON_EXIT_CAL                // Uncomment this line to declare a callback funtion when exiting from calibration
 /* ^^^ Library configuration ^^^ */
 
-#define RC_BUTTON_RX_EEPROM_BYTES(ButtonNb)     (((ButtonNb) + 1) * 2) /* Number of bytes to be stored in EPPROM for calibration (pulse width) (+1 for Mode) */
+#define RC_BUTTON_RX_STORAGE_WORDS(ButtonNb)    ((ButtonNb) + 1) /* Word0 = Pulse Map, Word1..N = button pulse widths */
+#define RC_BUTTON_RX_PREF_WORDS(ButtonNb)       RC_BUTTON_RX_STORAGE_WORDS(ButtonNb) /* Preferences stores one ushort per word: w0..wN */
+#define RC_BUTTON_RX_EEPROM_BYTES(ButtonNb)     (RC_BUTTON_RX_STORAGE_WORDS(ButtonNb) * 2) /* EEPROM stores same words as bytes */
+#define RC_BUTTON_RX_DEFAULT_PULSE_MAP          0xFFFF
+#define RC_BUTTON_RX_DEFAULT_BUTTON_WIDTH_US    600
 
 #define RC_BUTTON_RX_VERSION                    1
-#define RC_BUTTON_RX_REVISION                   4
+#define RC_BUTTON_RX_REVISION                   5
+
+#if defined(ARDUINO_ARCH_ESP32)
+enum RcButtonRxStorageMode : uint8_t
+{
+    RC_BUTTON_RX_STORAGE_EEPROM      = 0, /* ESP32 default: EEPROM emulation */
+    RC_BUTTON_RX_STORAGE_PREFERENCES = 1  /* ESP32 optional: NVS Preferences */
+};
+#endif
 
 typedef struct{
     Stream      *MyStream;
@@ -69,6 +82,10 @@ typedef struct{
     void        (*RxMode)(void);
     #endif
     uint16_t     EepromBaseAddr;
+#if defined(ARDUINO_ARCH_ESP32)
+    RcButtonRxStorageMode StorageMode;
+    char         PrefNamespace[16];
+#endif
     uint16_t     ButtonNb          :4, /* 1 to 15 max */
                  ButtonIdx         :4, /* 0 to 14 max */
                  InProgButtonIdx   :4, /* 0 to 14 max */
@@ -92,7 +109,14 @@ class RcButtonRx
                           #endif
                           uint8_t CrLineTerm, Rcul *MyRcul, uint8_t ChId, uint8_t ButtonNb, uint8_t ClientIdx = 5, uint16_t EepromBaseAddr = 0);
     void             txMode(void);
-    void             rxMode(void);
+    void             setStorageEEPROM(uint16_t EepromBaseAddr = 0); /* Legacy helper: selects EEPROM and sets base address. */
+    void             setStoragePreferences(const char *Namespace);
+#if defined(ARDUINO_ARCH_ESP32)
+    void             setStorageMode(RcButtonRxStorageMode Mode);   /* Select EEPROM or Preferences without changing address/namespace. */
+#else
+    void             setStorageMode(uint8_t Mode);                 /* Portable wrapper: EEPROM only. */
+#endif
+void             rxMode(void);
     uint8_t          getStoredEepromBytes(void);
     void             setPulseMap(uint16_t PulseMap); /* Set the Pulse Map Mode (For all the buttons at a time) */
     void             setPulseMode(uint8_t ButtonId, uint8_t PulseMode); /* PulseMode=1 -> Pulse Mode, PulseMode=0 -> Normal Mode */

@@ -37,6 +37,9 @@ En cas de perte de signal, toutes les commandes sont mises à 0 apres 2 secondes
 
 #if defined(ARDUINO_ARCH_RP2040) || defined(ARDUINO_ARCH_ESP32) || defined(__MKL26Z64__) || (defined(__IMXRT1062__) && defined(ARDUINO_TEENSY40))
 #include <EEPROM.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <Preferences.h>
+#endif
 #define EEPROM_READ_WORD(a)       EEPROM16_Read((a))
 #define EEPROM_UPDATE_WORD(a, b)  EEPROM16_Update((a), (b))
 #else
@@ -51,6 +54,8 @@ En cas de perte de signal, toutes les commandes sont mises à 0 apres 2 secondes
 
 #define GET_BUTTON_PULSE_WIDTH(EepromBaseAddr, ButtonIdx)           EEPROM_READ_WORD  ((EepromBaseAddr) + (((ButtonIdx) + 1) * 2))
 #define SET_BUTTON_PULSE_WIDTH(EepromBaseAddr, ButtonIdx, WidthUs)  EEPROM_UPDATE_WORD((EepromBaseAddr) + (((ButtonIdx) + 1) * 2), (WidthUs))
+
+
 
 #define VALID_CMD_TIME_PULSE_NB                                     3  /* Needs at least  3 consecutive valid RC pulses to enable/disable the output */
 #define INTER_CMD_TIME_PULSE_NB                                     20 /* Needs at least 20 consecutive RC pulses before accepting a new command for an output configured in Pulse Mode */
@@ -93,10 +98,60 @@ void EEPROM16_Update(uint16_t a, uint16_t b)
 
 #endif
 
+/* --------------------------------------------------------------------------
+   Storage backend helpers
+   -------------------------------------------------------------------------- */
+
+static uint16_t RcButtonRxStorage_ReadWord(RcButtonRxSt_t *Priv, uint16_t Offset)
+{
+#if defined(ARDUINO_ARCH_ESP32)
+  if(Priv->StorageMode == RC_BUTTON_RX_STORAGE_PREFERENCES)
+  {
+    char Key[12];
+    snprintf(Key, sizeof(Key), "w%u", (unsigned)(Offset / 2));
+    Preferences Prefs;
+    Prefs.begin(Priv->PrefNamespace, true);
+    uint16_t DefValue = (Offset == 0) ? RC_BUTTON_RX_DEFAULT_PULSE_MAP : RC_BUTTON_RX_DEFAULT_BUTTON_WIDTH_US;
+    uint16_t v = Prefs.getUShort(Key, DefValue);
+    Prefs.end();
+    return v;
+  }
+#endif
+
+  return EEPROM_READ_WORD((uint16_t)(Priv->EepromBaseAddr + Offset));
+}
+
+static void RcButtonRxStorage_WriteWord(RcButtonRxSt_t *Priv, uint16_t Offset, uint16_t Value)
+{
+#if defined(ARDUINO_ARCH_ESP32)
+  if(Priv->StorageMode == RC_BUTTON_RX_STORAGE_PREFERENCES)
+  {
+    char Key[12];
+    snprintf(Key, sizeof(Key), "w%u", (unsigned)(Offset / 2));
+    Preferences Prefs;
+    Prefs.begin(Priv->PrefNamespace, false);
+    Prefs.putUShort(Key, Value);
+    Prefs.end();
+    return;
+  }
+#endif
+
+  EEPROM_UPDATE_WORD((uint16_t)(Priv->EepromBaseAddr + Offset), Value);
+}
+
+#define GET_PULSE_MAP_PRIV(Priv)                               RcButtonRxStorage_ReadWord((Priv), 0)
+#define SET_PULSE_MAP_PRIV(Priv, PulseMap)                     RcButtonRxStorage_WriteWord((Priv), 0, (PulseMap))
+#define GET_BUTTON_PULSE_WIDTH_PRIV(Priv, ButtonIdx)           RcButtonRxStorage_ReadWord((Priv), (((ButtonIdx) + 1) * 2))
+#define SET_BUTTON_PULSE_WIDTH_PRIV(Priv, ButtonIdx, WidthUs)  RcButtonRxStorage_WriteWord((Priv), (((ButtonIdx) + 1) * 2), (WidthUs))
+
 /* Constructor */
 RcButtonRx::RcButtonRx()
 {
-
+#if defined(ARDUINO_ARCH_ESP32)
+  _Priv.StorageMode = RC_BUTTON_RX_STORAGE_EEPROM;
+  strncpy(_Priv.PrefNamespace, "RcButtonRx", sizeof(_Priv.PrefNamespace));
+  _Priv.PrefNamespace[sizeof(_Priv.PrefNamespace) - 1] = 0;
+#endif
 }
 
 void RcButtonRx::begin(Stream *MyStream,
@@ -121,16 +176,57 @@ void RcButtonRx::begin(Stream *MyStream,
   _Priv.ClientIdx         = ClientIdx;
   _Priv.EepromBaseAddr    = EepromBaseAddr;
 #if defined(ARDUINO_ARCH_ESP32)
-  /* ESP32 has no real EEPROM: EEPROM.h emulates it in Flash.
-     The emulated area must be initialized before any read/write.
-     Size includes the base offset because EepromBaseAddr can be non-zero. */
-  EEPROM.begin((uint16_t)(_Priv.EepromBaseAddr + getStoredEepromBytes()));
+  if(_Priv.StorageMode == RC_BUTTON_RX_STORAGE_EEPROM)
+  {
+    /* ESP32 has no real EEPROM: EEPROM.h emulates it in Flash.
+       The emulated area must be initialized before any read/write.
+       Size includes the base offset because EepromBaseAddr can be non-zero. */
+    EEPROM.begin((uint16_t)(_Priv.EepromBaseAddr + getStoredEepromBytes()));
+  }
 #endif
   _Priv.Calibration       = 0;
   _Priv.RcPulseValidNb    = 0;
   _Priv.RcPulseInterCmdNb = 0;
   _Priv.Outputs           = 0;
 }
+
+
+void RcButtonRx::setStorageEEPROM(uint16_t EepromBaseAddr)
+{
+  _Priv.EepromBaseAddr = EepromBaseAddr;
+
+#if defined(ARDUINO_ARCH_ESP32)
+  _Priv.StorageMode = RC_BUTTON_RX_STORAGE_EEPROM;
+  EEPROM.begin((uint16_t)(_Priv.EepromBaseAddr + getStoredEepromBytes()));
+#endif
+}
+
+void RcButtonRx::setStoragePreferences(const char *Namespace)
+{
+#if defined(ARDUINO_ARCH_ESP32)
+  _Priv.StorageMode = RC_BUTTON_RX_STORAGE_PREFERENCES;
+
+  if((Namespace != NULL) && (Namespace[0] != 0))
+  {
+    strncpy(_Priv.PrefNamespace, Namespace, sizeof(_Priv.PrefNamespace));
+    _Priv.PrefNamespace[sizeof(_Priv.PrefNamespace) - 1] = 0;
+  }
+#else
+  (void)Namespace;
+#endif
+}
+
+#if defined(ARDUINO_ARCH_ESP32)
+void RcButtonRx::setStorageMode(RcButtonRxStorageMode Mode)
+{
+  _Priv.StorageMode = Mode;
+}
+#else
+void RcButtonRx::setStorageMode(uint8_t Mode)
+{
+  (void)Mode;
+}
+#endif
 
 void RcButtonRx::txMode(void)
 {
@@ -175,7 +271,7 @@ uint8_t RcButtonRx::isInCalibrationMode(void)
 
 void RcButtonRx::setPulseMap(uint16_t PulseMap)
 {
-  SET_PULSE_MAP(_Priv.EepromBaseAddr, PulseMap);
+  SET_PULSE_MAP_PRIV(&_Priv, PulseMap);
 }
 
 #ifdef RC_BUTTON_RX_ON_EXIT_CAL
@@ -191,9 +287,9 @@ void RcButtonRx::setPulseMode(uint8_t ButtonId, uint8_t PulseMode)
 
   if(ButtonId && ButtonId <= _Priv.ButtonNb)
   {
-    PulseMap = GET_PULSE_MAP(_Priv.EepromBaseAddr);
+    PulseMap = GET_PULSE_MAP_PRIV(&_Priv);
     bitWrite(PulseMap, ButtonId - 1, !!PulseMode);
-    SET_PULSE_MAP(_Priv.EepromBaseAddr, PulseMap);
+    SET_PULSE_MAP_PRIV(&_Priv, PulseMap);
   }
 }
 
@@ -203,7 +299,7 @@ uint8_t RcButtonRx::isPulseMode(uint8_t ButtonId)
 
   if(ButtonId && ButtonId <= _Priv.ButtonNb)
   {
-    Ret = !!bitRead(GET_PULSE_MAP(_Priv.EepromBaseAddr), ButtonId - 1);
+    Ret = !!bitRead(GET_PULSE_MAP_PRIV(&_Priv), ButtonId - 1);
   }
 
   return(Ret);
@@ -227,7 +323,7 @@ uint16_t RcButtonRx::process(void)
         if(RxChar == CR)
         {
           WidthUs = _Priv.MyRcul->RculGetWidth_us(_Priv.ChId);
-          SET_BUTTON_PULSE_WIDTH(_Priv.EepromBaseAddr, _Priv.ButtonIdx, WidthUs);
+          SET_BUTTON_PULSE_WIDTH_PRIV(&_Priv, _Priv.ButtonIdx, WidthUs);
           txMode();
           _Priv.MyStream->print(WidthUs);eol();
           if(_Priv.ButtonIdx < (_Priv.ButtonNb - 1))
@@ -340,7 +436,7 @@ uint8_t RcButtonRx::getPushButtonIdx(uint16_t WidthUs)
 	Ret = NO_BUTTON_IDX; /* Init at Not Found */
 	for(uint8_t ButtonIdx = 0; ButtonIdx < _Priv.ButtonNb; ButtonIdx++)
 	{
-		Typ = GET_BUTTON_PULSE_WIDTH(_Priv.EepromBaseAddr, ButtonIdx);
+		Typ = GET_BUTTON_PULSE_WIDTH_PRIV(&_Priv, ButtonIdx);
 		Min = Typ - PUSH_BUTTON_TOLERENCE_US;
 		Max = Typ + PUSH_BUTTON_TOLERENCE_US;
 		if((WidthUs >= Min) && (WidthUs <= Max))
@@ -358,7 +454,7 @@ void RcButtonRx::displayButtonPulseWidth(char *Prefix /*= NULL*/)
   if(Prefix == NULL) _Priv.MyStream->print(F("B="));
   for(uint8_t Idx = 0; Idx < _Priv.ButtonNb; Idx++)
   {
-    _Priv.MyStream->print(EEPROM_READ_WORD(_Priv.EepromBaseAddr + ((Idx + 1) * 2)));
+    _Priv.MyStream->print(GET_BUTTON_PULSE_WIDTH_PRIV(&_Priv, Idx));
     if(Idx < (_Priv.ButtonNb - 1)) _Priv.MyStream->print(F(";"));
   }
   eol();
