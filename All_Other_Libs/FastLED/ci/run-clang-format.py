@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+# pyright: reportUnknownMemberType=false
 """A wrapper script around clang-format, suitable for linting multiple files
 and to use for continuous integration.
 
@@ -11,7 +12,6 @@ A diff output is produced and a sensible exit code is returned.
 from __future__ import print_function, unicode_literals
 
 import argparse
-import codecs
 import difflib
 import errno
 import fnmatch
@@ -19,15 +19,15 @@ import io
 import multiprocessing
 import os
 import signal
-import subprocess
 import sys
 import traceback
 from functools import partial
+from typing import Any, Generator, Optional, cast
 
-try:
-    from subprocess import DEVNULL  # py3k
-except ImportError:
-    DEVNULL = open(os.devnull, "wb")  # type: ignore
+from running_process import PIPE, CalledProcessError, RunningProcess
+from running_process.command_render import list2cmdline
+
+from ci.util.global_interrupt_handler import handle_keyboard_interrupt
 
 
 DEFAULT_EXTENSIONS = "c,h,C,H,cpp,hpp,cc,hh,c++,h++,cxx,hxx"
@@ -40,8 +40,8 @@ class ExitStatus:
     TROUBLE = 2
 
 
-def excludes_from_file(ignore_file):
-    excludes = []
+def excludes_from_file(ignore_file: str) -> list[str]:
+    excludes: list[str] = []
     try:
         with io.open(ignore_file, "r", encoding="utf-8") as f:
             for line in f:
@@ -59,13 +59,18 @@ def excludes_from_file(ignore_file):
     return excludes
 
 
-def list_files(files, recursive=False, extensions=None, exclude=None):
+def list_files(
+    files: list[str],
+    recursive: bool = False,
+    extensions: Optional[list[str]] = None,
+    exclude: Optional[list[str]] = None,
+) -> list[str]:
     if extensions is None:
         extensions = []
     if exclude is None:
         exclude = []
 
-    out = []
+    out: list[str] = []
     for file in files:
         if recursive and os.path.isdir(file):
             for dirpath, dnames, fnames in os.walk(file):
@@ -89,7 +94,7 @@ def list_files(files, recursive=False, extensions=None, exclude=None):
     return out
 
 
-def make_diff(file, original, reformatted):
+def make_diff(file: str, original: list[str], reformatted: list[str]) -> list[str]:
     return list(
         difflib.unified_diff(
             original,
@@ -102,29 +107,32 @@ def make_diff(file, original, reformatted):
 
 
 class DiffError(Exception):
-    def __init__(self, message, errs=None):
+    def __init__(self, message: str, errs: Optional[list[str]] = None):
         super(DiffError, self).__init__(message)
-        self.errs = errs or []
+        self.errs: list[str] = errs or []
 
 
 class UnexpectedError(Exception):
-    def __init__(self, message, exc=None):
+    def __init__(self, message: str, exc: Optional[Exception] = None):
         super(UnexpectedError, self).__init__(message)
         self.formatted_traceback = traceback.format_exc()
         self.exc = exc
 
 
-def run_clang_format_diff_wrapper(args, file):
+def run_clang_format_diff_wrapper(args: Any, file: str) -> tuple[list[str], list[str]]:
     try:
         ret = run_clang_format_diff(args, file)
         return ret
     except DiffError:
         raise
+    except KeyboardInterrupt as ki:
+        handle_keyboard_interrupt(ki)
+        raise
     except Exception as e:
         raise UnexpectedError("{}: {}: {}".format(file, e.__class__.__name__, e), e)
 
 
-def run_clang_format_diff(args, file):
+def run_clang_format_diff(args: Any, file: str) -> tuple[list[str], list[str]]:
     try:
         with io.open(file, "r", encoding="utf-8") as f:
             original = f.readlines()
@@ -161,40 +169,44 @@ def run_clang_format_diff(args, file):
     #   > -- http://clang.llvm.org/docs/InternalsManual.html#internals-diag-translation
     #
     # It's not pretty, due to Python 2 & 3 compatibility.
-    encoding_py3 = {}
+    encoding_py3: dict[str, str] = {}
     if sys.version_info[0] >= 3:
         encoding_py3["encoding"] = "utf-8"
 
+    # This used to drain stdout to EOF and only then start reading stderr,
+    # with the comment "hopefully the stderr pipe won't get full and block the
+    # process". It can: a file that makes clang-format emit more than the
+    # ~64 KB pipe buffer of diagnostics blocks the child in write() while we
+    # sit in readlines() on the other pipe. RunningProcess drains both
+    # concurrently, so the hope is no longer load-bearing.
+    #
+    # The Python 2 fallback branch that used to live here was unreachable
+    # (guarded by sys.version_info[0] >= 3, always true) and has been dropped.
     try:
-        proc = subprocess.Popen(
+        result = RunningProcess.run(
             invocation,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            **encoding_py3,
+            stdout=PIPE,
+            stderr=PIPE,
+            encoding="utf-8",
+            errors="replace",
         )
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
+        # RunningProcess reports a missing executable as RuntimeError.
         raise DiffError(
-            "Command '{}' failed to start: {}".format(
-                subprocess.list2cmdline(invocation), exc
-            )
+            "Command '{}' failed to start: {}".format(list2cmdline(invocation), exc)
         )
-    proc_stdout = proc.stdout
-    proc_stderr = proc.stderr
-    if sys.version_info[0] < 3:
-        # make the pipes compatible with Python 3,
-        # reading lines should output unicode
-        encoding = "utf-8"
-        proc_stdout = codecs.getreader(encoding)(proc_stdout)
-        proc_stderr = codecs.getreader(encoding)(proc_stderr)
-    # hopefully the stderr pipe won't get full and block the process
-    outs = list(proc_stdout.readlines())
-    errs = list(proc_stderr.readlines())
-    proc.wait()
-    if proc.returncode:
+    # keepends=True matches the old readlines() behavior exactly -- make_diff
+    # feeds these straight to difflib, which expects newline-terminated lines.
+    # The intermediate str annotations pin RunningProcess's loosely-typed
+    # stdout/stderr so the list[str] contract below still type-checks.
+    stdout_text = cast(str, result.stdout or "")
+    stderr_text = cast(str, result.stderr or "")
+    outs: list[str] = stdout_text.splitlines(keepends=True)
+    errs: list[str] = stderr_text.splitlines(keepends=True)
+    if result.returncode:
         raise DiffError(
             "Command '{}' returned non-zero exit status {}".format(
-                subprocess.list2cmdline(invocation), proc.returncode
+                list2cmdline(invocation), result.returncode
             ),
             errs,
         )
@@ -203,21 +215,21 @@ def run_clang_format_diff(args, file):
     return make_diff(file, original, outs), errs
 
 
-def bold_red(s):
+def bold_red(s: str) -> str:
     return "\x1b[1m\x1b[31m" + s + "\x1b[0m"
 
 
-def colorize(diff_lines):
-    def bold(s):
+def colorize(diff_lines: list[str]) -> Generator[str, None, None]:
+    def bold(s: str) -> str:
         return "\x1b[1m" + s + "\x1b[0m"
 
-    def cyan(s):
+    def cyan(s: str) -> str:
         return "\x1b[36m" + s + "\x1b[0m"
 
-    def green(s):
+    def green(s: str) -> str:
         return "\x1b[32m" + s + "\x1b[0m"
 
-    def red(s):
+    def red(s: str) -> str:
         return "\x1b[31m" + s + "\x1b[0m"
 
     for line in diff_lines:
@@ -233,23 +245,23 @@ def colorize(diff_lines):
             yield line
 
 
-def print_diff(diff_lines, use_color):
+def print_diff(diff_lines: list[str], use_color: bool) -> None:
     if use_color:
-        diff_lines = colorize(diff_lines)
+        diff_lines = list(colorize(diff_lines))
     if sys.version_info[0] < 3:
         sys.stdout.writelines((line.encode("utf-8") for line in diff_lines))
     else:
         sys.stdout.writelines(diff_lines)
 
 
-def print_trouble(prog, message, use_colors):
+def print_trouble(prog: str, message: str, use_colors: bool) -> None:
     error_text = "error:"
     if use_colors:
         error_text = bold_red(error_text)
     print("{}: {} {}".format(prog, error_text, message), file=sys.stderr)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--clang-format-executable",
@@ -291,7 +303,7 @@ def main():
         metavar="N",
         type=int,
         default=0,
-        help="run N clang-format jobs in parallel" " (default number of cpus + 1)",
+        help="run N clang-format jobs in parallel (default number of cpus + 1)",
     )
     parser.add_argument(
         "--color",
@@ -318,13 +330,14 @@ def main():
     # use default signal handling, like diff return SIGINT value on ^C
     # https://bugs.python.org/issue14229#msg156446
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+
     try:
-        signal.SIGPIPE
+        signal.SIGPIPE  # type: ignore
     except AttributeError:
         # compatibility, SIGPIPE does not exist on Windows
         pass
     else:
-        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # type: ignore
 
     colored_stdout = False
     colored_stderr = False
@@ -337,15 +350,22 @@ def main():
 
     version_invocation = [args.clang_format_executable, str("--version")]
     try:
-        subprocess.check_call(version_invocation, stdout=DEVNULL)
-    except subprocess.CalledProcessError as e:
+        # Output is captured and discarded (RunningProcess.run has no DEVNULL).
+        RunningProcess.run(
+            version_invocation,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+    except CalledProcessError as e:
         print_trouble(parser.prog, str(e), use_colors=colored_stderr)
         return ExitStatus.TROUBLE
-    except OSError as e:
+    except (OSError, RuntimeError) as e:
         print_trouble(
             parser.prog,
             "Command '{}' failed to start: {}".format(
-                subprocess.list2cmdline(version_invocation), e
+                list2cmdline(version_invocation), e
             ),
             use_colors=colored_stderr,
         )
@@ -364,7 +384,7 @@ def main():
     )
 
     if not files:
-        return
+        return retcode
 
     njobs = args.j
     if njobs == 0:

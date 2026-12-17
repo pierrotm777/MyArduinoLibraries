@@ -1,7 +1,11 @@
+#ifndef AUDIO_DIAG_ENABLED
+#define AUDIO_DIAG_ENABLED 0 // 0 disables audio + radio diagnostic instrumentation
+#endif
 #pragma once
 
 #include <Arduino.h>
 #include <SdFat.h>
+#include "TdgClock.h"
 #include "driver/i2s_std.h"
 
 #define STR_HELPER(x) #x
@@ -10,9 +14,9 @@
 // ==================================================
 // EspBoatAudio version
 // ==================================================
-#define ESPBOATAUDIO_VERSION_MAJOR 1
-#define ESPBOATAUDIO_VERSION_MINOR 1
-#define ESPBOATAUDIO_VERSION_PATCH 0
+#define ESPBOATAUDIO_VERSION_MAJOR 2
+#define ESPBOATAUDIO_VERSION_MINOR 0
+#define ESPBOATAUDIO_VERSION_PATCH 6
 
 #define ESPBOATAUDIO_VERSION_STRING \
   STR(ESPBOATAUDIO_VERSION_MAJOR) "." \
@@ -21,6 +25,8 @@
 
 class EspBoatAudio {
 public:
+// Bind diagnostics and implicit SdFile opens to the card initialized by the sketch.
+void setStorage(SdFat& card) { storage = &card; }
 enum AudioCodec : uint8_t {
 CODEC_PCM16 = 1,
 CODEC_IMA_ADPCM = 17
@@ -55,6 +61,15 @@ enum VoiceId : uint8_t {
   VOICE_TDG_KNOCK,
   VOICE_TDG_WASTEGATE,
 
+  VOICE_BEIER_ACCEL,
+  VOICE_BEIER_DECEL,
+  VOICE_BEIER_STOP,
+  VOICE_TDG_CHARGER,
+  VOICE_ENGINE2_A,
+  VOICE_ENGINE2_B,
+  VOICE_BEIER2_ACCEL,
+  VOICE_BEIER2_DECEL,
+  VOICE_BEIER2_STOP,
   VOICE_COUNT,
   
   
@@ -95,6 +110,27 @@ i2s_port_t port = I2S_NUM_0,
 int taskCore = 1);
 
 void end();
+
+// Attach already loaded RAM voices. Knock is retained and restarted in render.
+// Optional layers may be absent. IDs/generations are checked under renderMutex.
+// BEIER variants share decoded-frame position; PCM16 and mono IMA RAM.
+bool beierAttach(uint8_t group = 0);
+bool beierVariantAvailable(uint8_t index, uint8_t group = 0);
+void beierDetach(uint8_t group = 0);
+void beierSet(float pitch, float normalGain, float accelGain, float decelGain, uint32_t fadeMs, uint8_t group = 0);
+// Atomic complementary idle/run envelope, independent of variant fades.
+void beierSetLayers(float pitch, float idleGain, float runMix,
+                    float normalGain, float accelGain, float decelGain, uint32_t fadeMs, uint8_t group = 0);
+
+bool tdgAttach(VoiceId idle, VoiceId rev, uint8_t intervals, uint32_t accentMask);
+void tdgDetach();
+void tdgSetCharger(float gain);
+void tdgTraceTick();
+void diagnosticTick();
+void tdgTraceEnable(bool enabled) { trace.enabled = enabled; }
+void tdgSet(float pitch, float idleGain, float revGain, float knockGain,
+            float adaptiveGain, float turboGain, float fanGain, bool jake,
+            float jakeGain, float chargerGain=0.0f);
 
 void streamTick();
 void chainTick();
@@ -197,7 +233,8 @@ float volume = 1.0f,
 float pitch = 1.0f,
 uint8_t priority = 255);
 
-AudioHandle playPreloadedEngineLoop(bool keepGeneration = false);
+void voiceGenericStop(VoiceId voice, uint32_t durationMs, float targetPitch = 0.45f);
+AudioHandle playPreloadedEngineLoop(bool keepGeneration = false, VoiceId target = VOICE_COUNT);
 
 AudioHandle engineCrossfade(const char* newPath,
 uint32_t durationMs,
@@ -239,10 +276,16 @@ void unduck(AudioHandle h, uint32_t releaseMs);
 bool isPlaying(VoiceId id);
 uint32_t positionMillis(VoiceId id);
 uint32_t lengthMillis(VoiceId id);
+uint32_t positionFrames(VoiceId id);
+uint32_t lengthFrames(VoiceId id);
+uint32_t positionQ16(VoiceId id);
 
 bool isPlaying(AudioHandle h);
 uint32_t positionMillis(AudioHandle h);
 uint32_t lengthMillis(AudioHandle h);
+uint32_t positionFrames(AudioHandle h);
+uint32_t lengthFrames(AudioHandle h);
+uint32_t positionQ16(AudioHandle h);
 uint32_t remainingMillis(AudioHandle h);
 bool inWindow(AudioHandle h, uint32_t startMs, uint32_t endMs);
 void stop(AudioHandle h);
@@ -250,7 +293,12 @@ void stop(AudioHandle h);
 bool preloadFxCache(const char* path, bool pinned = false);
 bool pinFx(const char* path);
 void clearFxCache();
-void printVoicesStatus();
+// 0=CLASSIC, 1=BEIER, 2=TDG, 255=all voices (legacy default).
+uint8_t playingFileMask(const char paths[8][96]);
+// Actual file playback timing, including queue entries without a stored handle.
+bool playingFileWindow(const char* path,uint32_t afterMs,uint32_t beforeEndMs);
+uint32_t playingHandlesMask(const AudioHandle* handles,uint8_t count);
+void printVoicesStatus(uint8_t engineSystem = 255, bool doubleEngine = true);
 VoiceId currentEngineVoice() const;
 VoiceId currentAmbientVoice() const;
 
@@ -262,6 +310,7 @@ void setPsramProfile(PsramProfile profile);
 PsramProfile getPsramProfile() const;
 
 bool preloadEngineFxCache(const char* path, bool pinned = false);
+bool beierCached(const char* path);
 
 uint8_t preloadFolderAdpcmOnly(const char* folder);
 uint8_t preloadFolderPrefixAdpcmOnly(const char* folder, const char* prefix);
@@ -423,6 +472,9 @@ uint8_t* decodedBlock = nullptr;   // decoded PCM block for cached/RAM ADPCM
 uint32_t decodedBlockIndex = 0xFFFFFFFFUL;
 uint32_t decodedBlockBytes = 0;
 uint32_t decodedBlockFrames = 0;
+uint32_t decodedAltIndex = 0xFFFFFFFFUL;
+uint32_t decodedAltFrames = 0;
+uint8_t decodedLastSlot = 1;
 
 uint8_t* streamBlock[STREAM_BLOCK_COUNT] = {nullptr, nullptr};           // decoded PCM
 uint32_t streamBlockBytes[STREAM_BLOCK_COUNT] = {0, 0};
@@ -443,6 +495,58 @@ uint8_t queueIndex = 0;
 bool queuePending = false;
 };
 
+struct RuntimeDiag {
+  volatile uint32_t blocks=0, renderMax=0, lockMax=0, cycleMax=0, writeMax=0;
+  volatile uint32_t slow=0, lastSlowMs=0, errors=0, zeroBlocks=0, readFails=0, decodes=0, decodeMax=0, streamMiss=0, lastZeroMs=0;
+  volatile uint32_t stackFree=0, peak=0, active=0, streaming=0;
+  float master=1;
+} diag;
+#if AUDIO_DIAG_ENABLED
+struct SilentVoice { uint8_t id=0; uint32_t generation=0,frame=0,length=0; float gain=0,pitch=0; bool streaming=false; char file[96]={}; };
+struct SilentEvent { uint32_t ms=0,sourcePeak=0; float master=0; uint8_t count=0; SilentVoice voice[6]; };
+SilentEvent silentEvents[4];
+uint8_t silentRead=0,silentWrite=0,silentCount=0;
+uint32_t silentDropped=0;
+bool silentRun=false;
+#endif
+struct BeierRuntime {
+ bool enabled=false, layers=false;
+ float idleGain=0, runMix=0;
+ uint32_t idleGeneration=0;
+ uint32_t generations[3]={};
+ bool present[3]={};
+ float gains[3]={}, targets[3]={}, starts[3]={};
+ uint32_t rampFrames=0, rampIndex=0;
+} beier, beierSecond;
+void beierPrepareFrame(uint8_t group);
+
+struct AudioTrace {
+  volatile bool enabled = false;
+  float pitchMin=4, pitchMax=0, gainMin=6, gainMax=0;
+  volatile uint32_t loads=0, releases=0, resets=0, lastMemoryMs=0;
+  volatile uint32_t lastMemoryId=255, renderOver=0, lastRenderOverMs=0;
+  volatile uint32_t blocks = 0, late = 0, waitLate = 0, ioErrors = 0;
+  volatile uint32_t renderMaxUs = 0, waitMaxUs = 0, cycleMaxUs = 0;
+  volatile uint32_t invalidRef = 0, stops = 0;
+  volatile uint32_t lastStopId = 255, lastStopMs = 0;
+  uint32_t reportMs = 0;
+} trace;
+struct TdgRuntime {
+  bool enabled = false;
+  VoiceId idle = VOICE_ENGINE_A;
+  VoiceId rev = VOICE_ENGINE_B;
+  uint32_t generations[VOICE_COUNT] = {};
+  bool member[VOICE_COUNT] = {};
+  TdgClock clock;
+  uint32_t accentMask = 0x88;
+  float knockGain = 0, adaptiveGain = 1;
+  float idleGain = 0, revGain = 0, jakeGain = 0;
+  float jakeMix = 0;
+  bool jakeRequested = false, jakeActive = false;
+  uint32_t step = 65536;
+} tdg;
+void tdgPrepareFrame();
+
 Voice voices[VOICE_COUNT];
 Voice preloadedEngine;
 bool preloadedEngineValid = false;
@@ -455,6 +559,8 @@ float masterVolume = 1.0f;
 TaskHandle_t audioTaskHandle = nullptr;
 
 SemaphoreHandle_t mutex = nullptr;
+SdFat* storage = nullptr;
+bool openSdRead(SdFile& file, const char* path);
 SemaphoreHandle_t sdMutex = nullptr;
 SemaphoreHandle_t renderMutex = nullptr;
 

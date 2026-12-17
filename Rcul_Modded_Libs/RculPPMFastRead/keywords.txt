@@ -1,0 +1,9 @@
+RculPPMFastRead	KEYWORD1
+attach	KEYWORD2
+detach	KEYWORD2
+trackChId	KEYWORD2
+detectedChannelNb	KEYWORD2
+width_us	KEYWORD2
+cppmPeriod_us	KEYWORD2
+isSynchro	KEYWORD2
+signalPresent	KEYWORD2

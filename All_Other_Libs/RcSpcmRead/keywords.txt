@@ -1,0 +1,13 @@
+RcSpcmRead	KEYWORD1
+RcSpcmReadClass	KEYWORD1
+begin	KEYWORD2
+process	KEYWORD2
+channelUs	KEYWORD2
+channelRaw	KEYWORD2
+signalValid	KEYWORD2
+failsafeComplete	KEYWORD2
+failsafeUs	KEYWORD2
+validFrameCount	KEYWORD2
+crcErrorCount	KEYWORD2
+symbolErrorCount	KEYWORD2
+timingErrorCount	KEYWORD2

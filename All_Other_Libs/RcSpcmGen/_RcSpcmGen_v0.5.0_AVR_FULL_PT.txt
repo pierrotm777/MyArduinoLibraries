@@ -1,0 +1,18 @@
+RcSpcmGen v0.5.0 - 2026-10-06
+
+ESP32
+- Protocol and physical generator intentionally unchanged.
+- Existing Fail-Safe support retained.
+- ConsoleTest adds SWEEP ON / SWEEP OFF for CH1..CH8.
+
+AVR
+- Old non-working AVR backend removed.
+- Replaced by the hardware-validated V11/PT5 architecture.
+- Timer1 /8, OC1B hardware toggle, OCR1B += duration.
+- D12/PB6/OC1B on ATmega2560; D10/PB2/OC1B on ATmega328P.
+- Double duration buffer.
+- FULL Protothread builder outside ISR, one physical transition per PT slice.
+- First frame is built synchronously for deterministic startup.
+- Fail-Safe, Service/AUX, CH9/CH10 and CRC use the library's existing logical engine.
+
+Primary validated AVR target: ATmega2560.

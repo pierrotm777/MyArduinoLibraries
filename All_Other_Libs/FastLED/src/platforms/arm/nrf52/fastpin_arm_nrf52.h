@@ -1,5 +1,15 @@
+// IWYU pragma: private
+
 #ifndef __FASTPIN_ARM_NRF52_H
 #define __FASTPIN_ARM_NRF52_H
+
+#include "fl/stl/compiler_control.h"
+#include "fl/stl/static_assert.h"
+// Include fastpin_base.h to get FastPin base template
+// This reopens namespace fl but typedefs will still be in scope
+#include "fl/system/fastpin_base.h"
+#include "platforms/arm/nrf52/nrf52_pin.h"
+
 
 /*
 //
@@ -71,76 +81,24 @@
 */
 
 // manually define two structures, to avoid fighting with preprocessor macros
+// These are defined at global scope so they can be used by macros outside the namespace
 struct __generated_struct_NRF_P0 {
-    FASTLED_NRF52_INLINE_ATTRIBUTE constexpr static uintptr_t r() {
+    FASTLED_NRF52_INLINE_ATTRIBUTE constexpr static uintptr_t r() FL_NO_EXCEPT {
         return NRF_P0_BASE;
     }
 };
 // Not all NRF52 chips have two ports.  Only define if P1 is present.
 #if defined(NRF_P1_BASE)
 struct __generated_struct_NRF_P1 {
-    FASTLED_NRF52_INLINE_ATTRIBUTE constexpr static uintptr_t r() {
+    FASTLED_NRF52_INLINE_ATTRIBUTE constexpr static uintptr_t r() FL_NO_EXCEPT {
         return NRF_P1_BASE;
     }
 };
 #endif
 
+namespace fl {
 
-// The actual class template can then use a typename, for what is essentially a constexpr NRF_GPIO_Type*
-template <uint32_t _MASK, typename _PORT, uint8_t _PORT_NUMBER, uint8_t _PIN_NUMBER> class _ARMPIN  {
-public:
-    typedef volatile uint32_t * port_ptr_t;
-    typedef uint32_t port_t;
-
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void       setOutput() {
-        // OK for this to be more than one instruction, as unusual to quickly switch input/output modes
-        nrf_gpio_cfg(
-            nrf_pin(),
-            NRF_GPIO_PIN_DIR_OUTPUT,        // set pin as output
-            NRF_GPIO_PIN_INPUT_DISCONNECT,  // disconnect the input buffering
-            NRF_GPIO_PIN_NOPULL,            // neither pull-up nor pull-down resistors enabled
-            NRF_GPIO_PIN_H0H1,              // high drive mode required for faster speeds
-            NRF_GPIO_PIN_NOSENSE            // pin sense level disabled
-            );
-    }
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void       setInput()  {
-        // OK for this to be more than one instruction, as unusual to quickly switch input/output modes
-        nrf_gpio_cfg(
-            nrf_pin(),
-            NRF_GPIO_PIN_DIR_INPUT,         // set pin as input
-            NRF_GPIO_PIN_INPUT_DISCONNECT,  // disconnect the input buffering
-            NRF_GPIO_PIN_NOPULL,            // neither pull-up nor pull-down resistors enabled
-            NRF_GPIO_PIN_H0H1,              // high drive mode required for faster speeds
-            NRF_GPIO_PIN_NOSENSE            // pin sense level disabled
-            );
-    }
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void       hi()        { (reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUTSET = _MASK;            } // sets _MASK in the SET   OUTPUT register (output set high)
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void       lo()        { (reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUTCLR = _MASK;            } // sets _MASK in the CLEAR OUTPUT register (output set low)
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void       toggle()    { (reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUT ^= _MASK;              } // toggles _MASK bits in the OUTPUT GPIO port directly
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void       strobe()    { toggle();     toggle();                } // BUGBUG -- Is this used by FastLED?  Without knowing (for example) SPI Speed?
-    FASTLED_NRF52_INLINE_ATTRIBUTE static port_t     hival()     { return (reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUT | _MASK;        } // sets all _MASK bit(s) in the OUTPUT GPIO port to 1
-    FASTLED_NRF52_INLINE_ATTRIBUTE static port_t     loval()     { return (reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUT & ~_MASK;       } // sets all _MASK bit(s) in the OUTPUT GPIO port to 0
-    FASTLED_NRF52_INLINE_ATTRIBUTE static port_ptr_t port()      { return &((reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUT);             } // gets raw pointer to OUTPUT          GPIO port
-    FASTLED_NRF52_INLINE_ATTRIBUTE static port_ptr_t cport()     { return &((reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUTCLR);          } // gets raw pointer to SET   DIRECTION GPIO port
-    FASTLED_NRF52_INLINE_ATTRIBUTE static port_ptr_t sport()     { return &((reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUTSET);          } // gets raw pointer to CLEAR DIRECTION GPIO port
-    FASTLED_NRF52_INLINE_ATTRIBUTE static port_t     mask()      { return _MASK;                          } // gets the value of _MASK
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void hi (FASTLED_REGISTER port_ptr_t port) { hi();                      } // sets _MASK in the SET   OUTPUT register (output set high)
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void lo (FASTLED_REGISTER port_ptr_t port) { lo();                      } // sets _MASK in the CLEAR OUTPUT register (output set low)
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void set(FASTLED_REGISTER port_t     val ) { (reinterpret_cast<NRF_GPIO_Type*>(_PORT::r()))->OUT = val;     } // sets entire port's value (optimization used by FastLED)
-    FASTLED_NRF52_INLINE_ATTRIBUTE static void fastset(FASTLED_REGISTER port_ptr_t port, FASTLED_REGISTER port_t val) { *port = val; }
-    constexpr                      static uint32_t   nrf_pin2() { return NRF_GPIO_PIN_MAP(_PORT_NUMBER, _PIN_NUMBER); }
-    constexpr                      static bool       LowSpeedOnlyRecommended() {
-        // Caller must always determine if high speed use if allowed on a given pin,
-        // because it depends on more than just the chip packaging ... it depends on entire board (and even system) design.
-        return false; // choosing default to be FALSE, to allow users to ATTEMPT to use high-speed on pins where support is not known
-    }
-    // Expose the nrf pin (port/pin combined), port, and pin as properties (e.g., for setting up SPI)
-
-    FASTLED_NRF52_INLINE_ATTRIBUTE static uint32_t   nrf_pin()  { return NRF_GPIO_PIN_MAP(_PORT_NUMBER, _PIN_NUMBER); }
-};
-
-
-template <uint32_t _MASK, typename _PORT, uint8_t _PORT_NUMBER, uint8_t _PIN_NUMBER>
+template <u32 _MASK, typename _PORT, u8 _PORT_NUMBER, u8 _PIN_NUMBER>
 class _INVALID_ARMPIN: public _ARMPIN<_MASK, _PORT, _PORT_NUMBER, _PIN_NUMBER> {
 public:
     _INVALID_ARMPIN() {
@@ -149,64 +107,50 @@ public:
         Serial.println("Pausing execution for 2 seconds.");
         delay(2000);  // Give time for the message to be printed.
     }
-    
+
 };
 
-//
-// BOARD_PIN can be either the pin portion of a port.pin, or the combined NRF_GPIO_PIN_MAP() number.
-// For example both the following two defines refer to P1.15 (pin 47) as Arduino pin 3:
-//     _FL_DEFPIN(3, 15, 1);
-//     _FL_DEFPIN(3, 47, 1);
-//
-// Similarly, the following defines are all equivalent:
-//     _DEFPIN_ARM_IDENTITY_P1(47);
-//     _FL_DEFPIN(47, 15, 1);
-//     _FL_DEFPIN(47, 47, 1);
-//
+/// Native register pin for an Arduino pin, specialized for every pin in the
+/// variant table. Peripheral drivers (SPIM, PWM) use it so they keep native
+/// GPIO and PSEL routing when FASTLED_FORCE_SOFTWARE_PINS replaces FastPin.
+template <u8 PIN> class Nrf52HwPin {
+    // Instantiated only for pins missing from the variant table.
+    FL_STATIC_ASSERT(PIN == 255 && PIN != 255,
+                     "This pin is not in the nRF52 variant pin table, so the PWM and SPIM drivers cannot route it. Use a pin listed in fastpin_arm_nrf52_variants.h for your board.");
+};
 
-#define _FL_DEF_INVALID_PIN(ARDUINO_PIN, BOARD_PIN, BOARD_PORT)                 \
-    template<> class FastPin<ARDUINO_PIN> :              \
-    public _INVALID_ARMPIN<                               \
-        0,                                                \
-        __generated_struct_NRF_P0,                        \
-        0,                                                \
-        0                                                 \
-        >                                                \
-    {}
+/// True when Nrf52HwPin<PIN> names a real pad the PWM and SPIM drivers may
+/// route. Invalid pins derive from _INVALID_ARMPIN<0, NRF_P0, 0, 0>, so routing
+/// them would drive P0.00 (#5190). The derived-to-base pointer conversion is
+/// preferred over the conversion to const void*.
+template <u32 _MASK, typename _PORT, u8 _PORT_NUMBER, u8 _PIN_NUMBER>
+constexpr bool nrf52_is_invalid_pin(const _INVALID_ARMPIN<_MASK, _PORT, _PORT_NUMBER, _PIN_NUMBER>*) FL_NO_EXCEPT { return true; }
+constexpr bool nrf52_is_invalid_pin(const void*) FL_NO_EXCEPT { return false; }
+template <u8 PIN> constexpr bool nrf52_pin_routable() FL_NO_EXCEPT {
+    return !nrf52_is_invalid_pin(static_cast<const Nrf52HwPin<PIN>*>(nullptr));
+}
 
-#define _FL_DEFPIN(ARDUINO_PIN, BOARD_PIN, BOARD_PORT)   \
-    template<> class FastPin<ARDUINO_PIN> :              \
-    public _ARMPIN<                                      \
-        1u << (BOARD_PIN & 31u),                         \
-        __generated_struct_NRF_P ## BOARD_PORT,          \
-        (BOARD_PIN / 32),                                \
-        BOARD_PIN & 31u                                  \
-        >                                                \
-    {}
+}  // namespace fl
 
-#define _DEFPIN_ARM_IDENTITY_P0(ARDUINO_PIN)      \
-    template<> class FastPin<ARDUINO_PIN> :       \
-    public _ARMPIN<                               \
-        1u << (ARDUINO_PIN & 31u),                \
-        __generated_struct_NRF_P0,                \
-        0,                                        \
-        (ARDUINO_PIN & 31u) + 0                   \
-        >                                         \
-    {}
 
-#define _DEFPIN_ARM_IDENTITY_P1(ARDUINO_PIN)      \
-    template<> class FastPin<ARDUINO_PIN> :       \
-    public _ARMPIN<                               \
-        1u << (ARDUINO_PIN & 31u),                \
-        __generated_struct_NRF_P1,                \
-        1,                                        \
-        (ARDUINO_PIN & 31u) + 32                  \
-        >                                         \
-    {}
-
-// The actual pin definitions are in a separate header file...
-#include "fastpin_arm_nrf52_variants.h"
-
+#if defined(FASTLED_FORCE_SOFTWARE_PINS)
+// The variant table then emits only fl::Nrf52HwPin, so fl::FastPin uses
+// the forced software primary template in fastpin_base.h (#5070).
+#warning "Software pin support forced, pin access will be slightly slower."
+#define NO_HARDWARE_PIN_SUPPORT
+#undef HAS_HARDWARE_PIN_SUPPORT
+#else
 #define HAS_HARDWARE_PIN_SUPPORT
+#endif
+
+// Include variant-specific pin definitions
+#include "platforms/arm/nrf52/fastpin_arm_nrf52_variants.h" // allow-include-after-namespace
+#include "fl/stl/noexcept.h"
+
+FL_DISABLE_WARNING_PUSH
+FL_DISABLE_WARNING_DEPRECATED_REGISTER
+
+
+FL_DISABLE_WARNING_POP
 
 #endif // #ifndef __FASTPIN_ARM_NRF52_H

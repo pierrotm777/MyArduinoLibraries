@@ -10,6 +10,7 @@
  * Key Features:
  * - Dual hardware support (LEDC + MCPWM on S3)
  * - 20 total PWM channels on ESP32S3 (8 LEDC + 12 MCPWM)
+ * - 12 (6 supported) total PWM channels on ESP32C5 (6 LEDC + 6 MCPWM (not supported by library yet))
  * - Frequency locking for fixed-frequency applications (servos)
  * - Seamless hardware fallback when preferred hardware unavailable
  *
@@ -30,16 +31,26 @@
 	#include "Arduino.h"
 #endif
 
-#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
 #define NUM_PWM 6
 #elif defined(CONFIG_IDF_TARGET_ESP32S2)   ||  defined(CONFIG_IDF_TARGET_ESP32S3)
 #define NUM_PWM 8
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+/**
+ * @brief Number of PWM channels
+ * @details The ESP32C5 has 6 LEDC channels and 6 MCPWM channels, but the MCPWM channels require further changes
+ * @see Page 5 of https://documentation.espressif.com/esp32-c5_datasheet_en.pdf
+ */
+// #define NUM_PWM 12 // TODO: Add MCPWM support for the ESP32-C5
+#define NUM_PWM 6 // LEDC channels only
 #else
 #define NUM_PWM 16
 #endif
 
-// MCPWM support for ESP32S3
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
+// MCPWM support for ESP32S3 (legacy driver/mcpwm.h was removed in ESP-IDF 6.0;
+// fall back to LEDC-only when it is unavailable)
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && __has_include("driver/mcpwm.h")
+#define ESP32PWM_USE_MCPWM 1
 #include "driver/mcpwm.h"
 #define MCPWM_NUM_UNITS 2
 #define MCPWM_NUM_TIMERS_PER_UNIT 3
@@ -73,7 +84,7 @@ private:
 	bool isMCPWM = false;
 	int allocatenext(double freq);
 
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#if defined(ESP32PWM_USE_MCPWM)
 	mcpwm_unit_t mcpwmUnit;
 	mcpwm_timer_t mcpwmTimer;
 	mcpwm_operator_t mcpwmOperator;
@@ -146,7 +157,7 @@ public:
 	static ESP32PWM * ChannelUsed[NUM_PWM]; // used to track whether a channel is in service
 	static long timerFreqSet[4];
 
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#if defined(ESP32PWM_USE_MCPWM)
 	static MCPWMTimerInfo mcpwmTimers[MCPWM_NUM_UNITS][MCPWM_NUM_TIMERS_PER_UNIT];
 #endif
 
@@ -166,6 +177,10 @@ public:
 #elif defined(CONFIG_IDF_TARGET_ESP32C3)
 		if ((pin >=0 && pin <= 10) || //11
 				(pin >= 18 && pin <= 21)) //4
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+		if ((pin >=0 && pin <= 14) ||
+				(pin >= 12 && pin <= 14) ||
+				(pin >= 23 && pin <= 28))
 #elif defined(CONFIG_IDF_TARGET_ESP32C6)
 		if ((pin >=0 && pin <= 9) || //10
 				(pin >= 12 && pin <= 23)) //12
@@ -186,7 +201,7 @@ public:
 		return false;
 	}
 	static int channelsRemaining() {
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#if defined(ESP32PWM_USE_MCPWM)
 		return NUM_PWM + (MCPWM_NUM_UNITS * MCPWM_NUM_TIMERS_PER_UNIT * MCPWM_NUM_OPERATORS_PER_TIMER) - PWMCount;
 #else
 		return NUM_PWM - PWMCount;

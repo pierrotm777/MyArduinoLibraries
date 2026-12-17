@@ -1,9 +1,16 @@
+#!/usr/bin/env python3
+# pyright: reportUnknownMemberType=false
+
 import argparse
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
+
+from running_process import PIPE, CalledProcessError, CompletedProcess, RunningProcess
+from running_process.command_render import list2cmdline
+
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent
@@ -11,15 +18,33 @@ PROJECT_ROOT = HERE.parent
 IS_GITHUB = "GITHUB_ACTIONS" in os.environ
 
 
-def run_command(cmd, shell: bool = False, check=None, capture_output: bool = False):
-    check = check if check is not None else check
-    if shell:
-        cmd = subprocess.list2cmdline(cmd)
+def run_command(
+    cmd_list: list[str],
+    capture_output: bool = True,
+    shell: bool = False,
+    check: Optional[bool] = None,
+) -> Optional[str]:
+    """Run a command and return its output."""
+    actual_check = check if check is not None else False
+    cmd = cmd_list if not shell else list2cmdline(cmd_list)
 
-    result = subprocess.run(
-        cmd, capture_output=capture_output, text=True, shell=shell, check=check
+    result: CompletedProcess[str] = RunningProcess.run(
+        cmd,
+        stdout=PIPE if capture_output else None,
+        stderr=PIPE if capture_output else None,
+        text=True,
+        shell=shell,
+        check=actual_check,
+        encoding="utf-8",
+        errors="replace",
     )
-    return result.stdout.strip() if capture_output else None
+
+    if not capture_output:
+        return None
+
+    stdout: str = result.stdout
+    stdout = stdout.strip()
+    return stdout
 
 
 def parse_args():
@@ -58,28 +83,50 @@ def main():
         cmd_list = [
             "uv",
             "run",
-            "ci/ci-compile.py",
+            "python",
+            "-m",
+            "ci.ci-compile",
             args.board,
             "--examples",
             args.example,
         ] + args.extra_args
         try:
             run_command(cmd_list, shell=True, capture_output=IS_GITHUB, check=True)
-        except subprocess.CalledProcessError:
+        except CalledProcessError:
             run_command(cmd_list, shell=True, capture_output=False, check=True)
 
     output = run_command(
-        ["uv", "run", "ci/compiled_size.py", "--board", args.board],
+        [
+            "uv",
+            "run",
+            "-m",
+            "ci.compiled_size",
+            "--board",
+            args.board,
+            "--example",
+            args.example,
+        ],
         capture_output=True,
     )
-    size_match = re.search(r": *(\d+)", output)
+    # Echo it. `ci.compiled_size` reports which ELF it measured ("measured
+    # fbuild ELF: <path>"), and capturing without printing threw that away,
+    # so the log recorded a number with no way to tell which binary produced
+    # it (FastLED#4402).
+    if output:
+        print(output)
+    size_match = re.search(r": *(\d+)", output)  # type: ignore
 
     if not size_match:
         print("Error: Unable to extract size from output")
         print(f"Output: {output}")
         sys.exit(1)
 
-    size = int(size_match.group(1))
+    size_str = size_match.group(1)  # type: ignore[misc]
+    assert isinstance(size_str, str), "Size group must be a string"
+    if not size_str:
+        print("Error: Size group is empty")
+        sys.exit(1)
+    size = int(size_str)
 
     if args.max_size is not None and args.max_size > 0:
         max_size = args.max_size

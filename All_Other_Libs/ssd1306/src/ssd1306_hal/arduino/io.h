@@ -41,9 +41,17 @@
     #include <avr/sleep.h>
     #include <avr/pgmspace.h>
     #include <avr/interrupt.h>
-    #elif defined(ARDUINO_ARCH_SAMD)
-    #include <api/deprecated-avr-comp/avr/pgmspace.h>
-    #include <api/deprecated-avr-comp/avr/interrupt.h>
+    #elif defined(__has_include)
+        /* Newer ArduinoCore-API based cores (SAMD, Zephyr, ...) moved AVR compatibility
+         * headers to api/deprecated-avr-comp, while older board packages still keep
+         * them at <avr/...>. Pick whichever exists. */
+        #if __has_include(<api/deprecated-avr-comp/avr/pgmspace.h>)
+        #include <api/deprecated-avr-comp/avr/pgmspace.h>
+        #include <api/deprecated-avr-comp/avr/interrupt.h>
+        #else
+        #include <avr/pgmspace.h>
+        #include <avr/interrupt.h>
+        #endif
     #else
     #include <avr/pgmspace.h>
     #include <avr/interrupt.h>
@@ -200,19 +208,30 @@
     /** The macro is defined when SPI library is available */
     #define CONFIG_PLATFORM_SPI_AVAILABLE
 
-#else
-    /** The macro is defined when i2c Wire library is available */
-    #define CONFIG_SOFTWARE_I2C_AVAILABLE
+#elif defined(ARDUINO_ARCH_RP2040)
+
     /** The macro is defined when i2c Wire library is available */
     #define CONFIG_PLATFORM_I2C_AVAILABLE
     /** The macro is defined when Wire library speed can be configured */
     #define SSD1306_WIRE_CLOCK_CONFIGURABLE
-    /** The macro is defined when TWI module is available (ATTINY) */
-    #define CONFIG_TWI_I2C_AVAILABLE
     /** The macro is defined when SPI library is available */
     #define CONFIG_PLATFORM_SPI_AVAILABLE
+
+#else
+    /** The macro is defined when i2c Wire library is available */
+    #define CONFIG_PLATFORM_I2C_AVAILABLE
+    /** The macro is defined when Wire library speed can be configured */
+    #define SSD1306_WIRE_CLOCK_CONFIGURABLE
+    /** The macro is defined when SPI library is available */
+    #define CONFIG_PLATFORM_SPI_AVAILABLE
+    #if defined(__AVR__)
+    /** The macro is defined when software i2c is available */
+    #define CONFIG_SOFTWARE_I2C_AVAILABLE
+    /** The macro is defined when TWI module is available (ATTINY) */
+    #define CONFIG_TWI_I2C_AVAILABLE
     /** The macro is defined when SPI module is available (ATMEGA) */
     #define CONFIG_AVR_SPI_AVAILABLE
+    #endif
 #endif
 
 //#ifdef CONFIG_PLATFORM_I2C_AVAILABLE

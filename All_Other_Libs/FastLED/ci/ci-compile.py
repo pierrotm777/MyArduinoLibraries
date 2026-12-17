@@ -1,316 +1,448 @@
+from __future__ import annotations
+
+
+#!/usr/bin/env python3
 """
-Runs the compilation process for all examples on all boards in parallel.
-Build artifacts are recycled within a board group so that subsequent ino
-files are built faster.
+FastLED Example Compiler
+
+Builds FastLED examples for boards through ``BoardCompiler`` (fbuild).
+
+ESP32 QEMU builds use ``ci/stage_fbuild_project.py`` followed by fbuild's
+native ``test-emu`` command. This compiler does not assemble emulator images.
 """
 
-import argparse
+import os
+import shutil
 import sys
-import time
-import warnings
 from pathlib import Path
-
-from ci.boards import Board, get_board
-from ci.concurrent_run import ConcurrentRunArgs, concurrent_run
-from ci.locked_print import locked_print
-
-HERE = Path(__file__).parent.resolve()
-
-LIBS = ["src", "ci"]
-EXTRA_LIBS = [
-    "https://github.com/me-no-dev/ESPAsyncWebServer.git",
-    "ArduinoOTA",
-    "SD",
-    "FS",
-    "ESPmDNS",
-    "WiFi",
-    "WebSockets",
-]
-BUILD_FLAGS = ["-Wl,-Map,firmware.map", "-fopt-info-all=optimization_report.txt"]
-
-# Default boards to compile for. You can use boards not defined here but
-# if the board isn't part of the officially supported platformio boards then
-# you will need to add the board to the ~/.platformio/platforms directory.
-# prior to running this script. This happens automatically as of 2024-08-20
-# with the github workflow scripts.
-DEFAULT_BOARDS_NAMES = [
-    "apollo3_red",
-    "apollo3_thing_explorable",
-    "web",  # work in progress
-    "uno",  # Build is faster if this is first, because it's used for global init.
-    "esp32dev",
-    "esp01",  # ESP8266
-    "esp32c3",
-    "attiny85",
-    "ATtiny1616",
-    "esp32c6",
-    "esp32s3",
-    "yun",
-    "digix",
-    "teensy30",
-    "teensy41",
-    "adafruit_feather_nrf52840_sense",
-    "xiaoblesense_adafruit",
-    "rpipico",
-    "rpipico2",
-    "uno_r4_wifi",
-    "esp32rmt_51",
-    "esp32dev_idf44",
-    "bluepill",
-    "esp32rmt_51",
-    "giga_r1",
-]
-
-OTHER_BOARDS_NAMES = [
-    "nano_every",
-    "esp32-c2-devkitm-1",
-]
-
-# Examples to compile.
-DEFAULT_EXAMPLES = [
-    "Apa102",
-    "Apa102HD",
-    "Apa102HDOverride",
-    "Blink",
-    "Blur",
-    "Chromancer",
-    "ColorPalette",
-    "ColorTemperature",
-    "Cylon",
-    "DemoReel100",
-    "FirstLight",
-    "Fire2012",
-    "Multiple/MultipleStripsInOneArray",
-    "Multiple/ArrayOfLedArrays",
-    "Noise",
-    "NoisePlayground",
-    "NoisePlusPalette",
-    "LuminescentGrand",
-    "Pacifica",
-    "Pride2015",
-    "RGBCalibrate",
-    "RGBSetDemo",
-    "RGBW",
-    "Overclock",
-    "RGBWEmulated",
-    "TwinkleFox",
-    "XYMatrix",
-    "FxGfx2Video",
-    "FxSdCard",
-    "FxCylon",
-    "FxDemoReel100",
-    "FxTwinkleFox",
-    "FxFire2012",
-    "FxNoisePlusPalette",
-    "FxPacifica",
-    "FxEngine",
-    "WS2816",
-]
-
-EXTRA_EXAMPLES: dict[Board, list[str]] = {
-    # ESP32DEV: ["EspI2SDemo"],
-    # ESP32_S3_DEVKITC_1: ["EspS3I2SDemo"],
-}
+from typing import TYPE_CHECKING
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="Compile FastLED examples for various boards."
-    )
-    # parser.add_argument(
-    #     "--boards", type=str, help="Comma-separated list of boards to compile for"
-    # )
-    # needs to be a positional argument instead
-    parser.add_argument(
-        "boards",
-        type=str,
-        help="Comma-separated list of boards to compile for",
-        nargs="?",
-    )
-    parser.add_argument(
-        "--examples", type=str, help="Comma-separated list of examples to compile"
-    )
-    parser.add_argument(
-        "--exclude-examples", type=str, help="Examples that should be excluded"
-    )
-    parser.add_argument(
-        "--skip-init", action="store_true", help="Skip the initialization step"
-    )
-    parser.add_argument(
-        "--defines", type=str, help="Comma-separated list of compiler definitions"
-    )
-    parser.add_argument(
-        "--extra-packages",
-        type=str,
-        help="Comma-separated list of extra packages to install",
-    )
-    parser.add_argument(
-        "--add-extra-esp32-libs",
-        action="store_true",
-        help="Add extra libraries to the libraries list to check against compiler errors.",
-    )
-    parser.add_argument(
-        "--build-dir", type=str, help="Override the default build directory"
-    )
-    parser.add_argument(
-        "--no-project-options",
-        action="store_true",
-        help="Don't use custom project options",
-    )
-    parser.add_argument(
-        "--interactive",
-        action="store_true",
-        help="Enable interactive mode to choose a board",
-    )
-    # Passed by the github action to disable interactive mode.
-    parser.add_argument(
-        "--no-interactive", action="store_true", help="Disable interactive mode"
-    )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Enable verbose output"
-    )
-    parser.add_argument(
-        "--supported-boards",
-        action="store_true",
-        help="Print the list of supported boards and exit",
-    )
-    args, unknown = parser.parse_known_args()
-    if unknown:
-        warnings.warn(f"Unknown arguments: {unknown}")
-    # if --interactive and --no-interative are both passed, --no-interactive takes precedence.
-    if args.interactive and args.no_interactive:
-        warnings.warn(
-            "Both --interactive and --no-interactive were passed, --no-interactive takes precedence."
-        )
-        args.interactive = False
-    return args
+if TYPE_CHECKING:
+    from ci.compiler.argument_parser import CompilationConfig
 
 
-def remove_duplicates(items: list[str]) -> list[str]:
-    seen = set()
-    out = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+def _copy_requested_build_info(source: Path, destination: Path) -> bool:
+    """Copy requested build metadata, failing without creating an error-shaped file."""
+    if not source.exists():
+        print(f"ERROR: Build info not found at {source}")
+        return False
+    try:
+        shutil.copy(source, destination)
+    except OSError as e:
+        print(f"ERROR: Failed to write build info: {e}")
+        return False
+    print(f"Build info written to: {destination}")
+    return True
 
 
-def choose_board_interactively(boards: list[str]) -> list[str]:
-    print("Available boards:")
-    boards = remove_duplicates(sorted(boards))
-    for i, board in enumerate(boards):
-        print(f"[{i}]: {board}")
-    print("[all]: All boards")
-    out: list[str] = []
-    while True:
-        try:
-            # choice = int(input("Enter the number of the board(s) you want to compile to: "))
-            input_str = input(
-                "Enter the number of the board(s) you want to compile to, or it's name(s): "
-            )
-            if "all" in input_str:
-                return boards
-            for board in input_str.split(","):
-                if board == "":
-                    continue
-                if not board.isdigit():
-                    out.append(board)  # Assume it's a board name.
-                else:
-                    index = int(board)  # Find the board from the index.
-                    if 0 <= index < len(boards):
-                        out.append(boards[index])
-                    else:
-                        warnings.warn(f"invalid board index: {index}, skipping")
-            if not out:
-                print("Please try again.")
-                continue
-            return out
-        except ValueError:
-            print("Invalid input. Please enter a number.")
+# handle_docker_compilation() removed in #2812 — compilation Docker has been
+# decommissioned. The niteris/fastled-compiler-* image family that wrapped
+# `bash compile --docker` was a stop-gap against the previous backend
+# self-poisoning its package cache; fbuild does not.
 
 
-def resolve_example_path(example: str) -> Path:
-    example_path = HERE.parent / "examples" / example
-    if not example_path.exists():
-        raise FileNotFoundError(f"Example '{example}' not found at '{example_path}'")
-    return example_path
+def _wasm_fast_path() -> int | None:
+    """Detect 'wasm' in argv and short-circuit to wasm_compile without heavy imports.
 
+    Returns exit code if handled, None to fall through to full argument parser.
+    Saves ~130ms by skipping CompilationArgumentParser and its 62 transitive imports.
+    """
+    # argv: ci-compile.py wasm ExampleName [--clean] [--run] [--defines ...]
+    args = sys.argv[1:]
+    has_clean = "--clean" in args
+    if has_clean:
+        args = [arg for arg in args if arg != "--clean"]
+    if not args or args[0].lower() != "wasm":
+        return None
+    rest = args[1:]
 
-def create_concurrent_run_args(args: argparse.Namespace) -> ConcurrentRunArgs:
-    skip_init = args.skip_init
-    if args.interactive:
-        boards = choose_board_interactively(DEFAULT_BOARDS_NAMES + OTHER_BOARDS_NAMES)
-    else:
-        boards = args.boards.split(",") if args.boards else DEFAULT_BOARDS_NAMES
-    projects: list[Board] = []
-    for board in boards:
-        projects.append(get_board(board, no_project_options=args.no_project_options))
-    extra_examples: dict[Board, list[Path]] = {}
-    if args.examples is None:
-        for b, _examples in EXTRA_EXAMPLES.items():
-            resolved_examples = [resolve_example_path(example) for example in _examples]
-            extra_examples[b] = resolved_examples
-    examples = args.examples.split(",") if args.examples else DEFAULT_EXAMPLES
-    examples_paths = [resolve_example_path(example) for example in examples]
-    # now process example exclusions.
-    if args.exclude_examples:
-        exclude_examples = args.exclude_examples.split(",")
-        examples_paths = [
-            example
-            for example in examples_paths
-            if example.name not in exclude_examples
-        ]
-        for exclude in exclude_examples:
-            examples.remove(exclude)
+    # Extract example name (first positional, skipping flags)
+    example = None
+    has_run = False
+    has_check = False
+    has_verbose = False
     defines: list[str] = []
-    if args.defines:
-        defines.extend(args.defines.split(","))
-    extra_packages: list[str] = []
-    if args.extra_packages:
-        extra_packages.extend(args.extra_packages.split(","))
-    build_dir = args.build_dir
-    extra_scripts = "pre:lib/ci/ci-flags.py"
-    verbose = args.verbose
+    index = 0
+    while index < len(rest):
+        a = rest[index]
+        if a == "--run":
+            has_run = True
+        elif a == "--check":
+            has_check = True
+        elif a in ("-v", "--verbose"):
+            has_verbose = True
+        elif a == "--just-compile":
+            pass  # ignored, kept for compat
+        elif a == "--examples" and index + 1 < len(rest):
+            index += 1
+            example = rest[index]
+        elif a.startswith("--examples="):
+            example = a.split("=", 1)[1]
+        elif a == "--defines" and index + 1 < len(rest):
+            index += 1
+            defines.extend(item for item in rest[index].split(",") if item)
+        elif a.startswith("--defines="):
+            defines.extend(item for item in a.split("=", 1)[1].split(",") if item)
+        elif not a.startswith("-") and example is None:
+            example = a
+        index += 1
 
-    out: ConcurrentRunArgs = ConcurrentRunArgs(
-        projects=projects,
-        examples=examples_paths,
-        skip_init=skip_init,
-        defines=defines,
-        extra_packages=extra_packages,
-        libs=LIBS,
-        build_dir=build_dir,
-        extra_scripts=extra_scripts,
-        cwd=str(HERE.parent),
-        board_dir=(HERE / "boards").absolute().as_posix(),
-        build_flags=BUILD_FLAGS,
-        verbose=verbose,
-        extra_examples=extra_examples,
-    )
-    return out
+    if example is None:
+        example = "wasm"
+
+    if has_verbose:
+        os.environ["VERBOSE"] = "1"
+
+    if has_run or has_check:
+        # --run/--check need wasm_compile for Playwright orchestration.
+        saved_argv = sys.argv
+        sys.argv = ["ci.wasm_compile", f"examples/{example}"]
+        if has_clean:
+            sys.argv.append("--force")
+        if defines:
+            sys.argv.extend(["--defines", ",".join(defines)])
+        sys.argv.append("--check" if has_check else "--run")
+        try:
+            from ci.wasm_compile import main as wasm_compile_main
+
+            return wasm_compile_main(None)
+        finally:
+            sys.argv = saved_argv
+
+    # Compile-only fast path: call wasm_build.build() directly,
+    # skipping both wasm_compile and argparse (~47ms saved)
+    from ci.wasm_build import resolve_example_dir
+
+    output_dir = resolve_example_dir(example) / "fastled_js"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_js = output_dir / "fastled.js"
+
+    from ci.wasm_build import build as wasm_build
+
+    if defines:
+        rc = wasm_build(
+            example=example,
+            output=output_js.as_posix(),
+            verbose=has_verbose,
+            force=has_clean,
+            defines=defines,
+        )
+    else:
+        rc = wasm_build(
+            example=example,
+            output=output_js.as_posix(),
+            verbose=has_verbose,
+            force=has_clean,
+        )
+    if rc == 0:
+        print("WASM compilation successful")
+    else:
+        print("WASM compilation failed")
+    return rc
 
 
 def main() -> int:
     """Main function."""
-    args = parse_args()
-    if args.supported_boards:
-        print(",".join(DEFAULT_BOARDS_NAMES))
-        return 0
-    if args.add_extra_esp32_libs:
-        LIBS.extend(EXTRA_LIBS)
+    # WASM fast path: bypass full argument parser + heavy imports (~150ms saved)
+    wasm_rc = _wasm_fast_path()
+    if wasm_rc is not None:
+        return wasm_rc
 
-    # Set the working directory to the script's parent directory.
-    run_args = create_concurrent_run_args(args)
+    # Non-WASM path: load stdlib + heavy imports (~25ms + ~350ms)
+    import time
+    from pathlib import Path
+    from typing import Optional
+
+    from ci.util.global_interrupt_handler import install_signal_handler
+
+    install_signal_handler()
+
+    # Parse arguments using new CompilationArgumentParser
+    from ci.compiler.argument_parser import CompilationArgumentParser, WorkflowType
+
+    # Compilation Docker has been decommissioned (#2812). Project root is
+    # always derived from this file's location.
+    project_root = Path(__file__).parent.parent.absolute()
+    parser = CompilationArgumentParser(project_root)
+
+    # First check if --supported-boards was requested before full parsing
+    if "--supported-boards" in sys.argv:
+        from ci.compiler.board_example_utils import get_default_boards
+
+        print(",".join(get_default_boards()))
+        return 0
+
+    config = parser.parse()
+
+    # Handle verbose mode
+    if config.verbose:
+        os.environ["VERBOSE"] = "1"
+
+    # Handle default boards if none specified
+    if not config.boards:
+        from ci.boards import Board, create_board
+        from ci.compiler.board_example_utils import get_default_boards
+
+        board_names = get_default_boards()
+        boards: list[Board] = []
+        for board_name in board_names:
+            try:
+                board = create_board(board_name, no_project_options=False)
+                boards.append(board)
+            except KeyboardInterrupt as ki:
+                from ci.util.global_interrupt_handler import handle_keyboard_interrupt
+
+                handle_keyboard_interrupt(ki)
+                raise
+            except Exception as e:
+                print(f"ERROR: Failed to get board '{board_name}': {e}")
+                return 1
+        # Create new config with default boards
+        from ci.compiler.argument_parser import CompilationConfig
+
+        config = CompilationConfig(
+            boards=boards,
+            examples=config.examples,
+            workflow=config.workflow,
+            defines=config.defines,
+            extra_packages=config.extra_packages,
+            verbose=config.verbose,
+            output_path=config.output_path,
+            log_failures=config.log_failures,
+            max_failures=config.max_failures,
+            wasm_run=config.wasm_run,
+            skip_filters=config.skip_filters,
+            no_parallel=config.no_parallel,
+        )
+
+    # The "auto-detect Docker availability + force --local on GitHub Actions"
+    # block that lived here was removed in #2812. With compilation Docker
+    # decommissioned, native compilation is the only path — no auto-detection
+    # or CI override needed.
+
+    # Handle WASM compilation by delegating to wasm_compile.py
+    if config.workflow == WorkflowType.WASM:
+        if len(config.boards) > 1:
+            print("ERROR: WASM compilation cannot be combined with other boards")
+            return 1
+
+        examples = config.examples
+        if not examples:
+            examples = ["wasm"]
+
+        if len(examples) != 1:
+            print(
+                f"ERROR: WASM compilation requires exactly one example, got {len(examples)}: {examples}"
+            )
+            return 1
+
+        # Call wasm_compile in-process to avoid ~180ms Python spawn overhead
+        example = examples[0]
+        saved_argv = sys.argv
+        sys.argv = ["ci.wasm_compile", f"examples/{example}"]
+        if config.defines:
+            sys.argv.extend(["--defines", ",".join(config.defines)])
+        if config.wasm_run:
+            sys.argv.append("--run")
+        try:
+            from ci.wasm_compile import main as wasm_compile_main
+
+            return wasm_compile_main(None)
+        finally:
+            sys.argv = saved_argv
+
+    # --- board path: lazy-import heavy deps (~350ms) ---
+    from ci.compiler.board_example_utils import resolve_example_path
+    from ci.compiler.compilation_orchestrator import (
+        compile_board_examples,
+        format_elapsed_time,
+    )
+    from ci.compiler.formatting_utils import red_text, yellow_text
+    from ci.compiler.output_utils import copy_build_artifact, validate_output_path
+
+    # Get boards and examples from config
+    boards = config.boards
+    examples = config.examples
+
+    # Validate examples exist
+    for example in examples:
+        try:
+            resolve_example_path(example)
+        except FileNotFoundError as e:
+            print(f"ERROR: {e}")
+            return 1
+
+    # Validate the output path if specified
+    if config.output_path:
+        sketch_name = examples[0]
+        board = boards[0]
+        validate_result = validate_output_path(
+            str(config.output_path), sketch_name, board
+        )
+        if not validate_result.is_valid:
+            print(f"ERROR: {validate_result.error_message}")
+            return 1
+
+    # Set up defines (make a mutable copy)
+    defines = list(config.defines)
+
+    # Check if we're compiling Esp32C3_SPI_ISR and auto-enable validation
+    for example in examples:
+        if "Esp32C3_SPI_ISR" in example and len(examples) == 1:
+            if "FL_SPI_ISR_VALIDATE" not in defines:
+                defines.append("FL_SPI_ISR_VALIDATE")
+                print(
+                    yellow_text(
+                        "⚠️  Auto-enabling FL_SPI_ISR_VALIDATE for Esp32C3_SPI_ISR validation testing"
+                    )
+                )
+            break
+
+    # Start compilation
     start_time = time.time()
-    rtn = concurrent_run(args=run_args)
-    time_taken = time.strftime("%Mm:%Ss", time.gmtime(time.time() - start_time))
-    locked_print(f"Compilation finished in {time_taken}.")
-    return rtn
+    print(
+        f"Starting compilation for {len(boards)} boards with {len(examples)} examples"
+    )
+
+    compilation_errors: list[str] = []
+    failed_example_names: list[str] = []
+    failure_logs_dir: Optional[Path] = config.log_failures
+    stopped_early: bool = False
+
+    # Compile for each board
+    for board in boards:
+        result = compile_board_examples(
+            board=board,
+            examples=examples,
+            defines=defines,
+            verbose=config.verbose,
+            extra_packages=config.extra_packages if config.extra_packages else None,
+            max_failures=config.max_failures,
+            skip_filters=config.skip_filters,
+        )
+
+        if not result.ok:
+            # Record board-level error
+            compilation_errors.append(f"Board {board.board_name} failed")
+            print(red_text(f"ERROR: Compilation failed for board {board.board_name}"))
+            # Print each failing sketch's stdout and collect names for summary
+            for sketch in result.sketch_results:
+                if not sketch.success:
+                    if sketch.example and sketch.example not in failed_example_names:
+                        failed_example_names.append(sketch.example)
+                    # Write per-example failure logs when requested
+                    if failure_logs_dir is not None:
+                        try:
+                            failure_logs_dir.mkdir(parents=True, exist_ok=True)
+                            safe_name = f"{sketch.example}.log"
+                            log_path = failure_logs_dir / safe_name
+                            with log_path.open(
+                                "a", encoding="utf-8", errors="ignore"
+                            ) as f:
+                                f.write(sketch.output)
+                                f.write("\n")
+                        except KeyboardInterrupt:
+                            print("Keyboard interrupt detected, cancelling builds")
+                            import _thread
+
+                            _thread.interrupt_main()
+                            raise
+                        except Exception as e:
+                            print(
+                                f"Warning: Could not write failure log for {sketch.example}: {e}"
+                            )
+                    print(f"\n{'-' * 60}")
+                    print(f"Sketch: {sketch.example}")
+                    print(f"{'-' * 60}")
+                    # Print the collected output for this sketch
+                    print(sketch.output)
+
+            # Check if compilation stopped early due to max_failures
+            if result.stopped_early:
+                stopped_early = True
+                break
+
+            # Continue with other boards instead of stopping
+        else:
+            # Compilation succeeded - handle -o/--out option if specified
+            if config.output_path:
+                sketch_name = examples[0]  # We already validated there's exactly one
+                copy_validate_result = validate_output_path(
+                    str(config.output_path), sketch_name, board
+                )
+                if copy_validate_result.is_valid:
+                    from ci.compiler.path_manager import board_build_dir
+
+                    build_dir = board_build_dir(board.board_name)
+
+                    if not copy_build_artifact(
+                        build_dir,
+                        board,
+                        sketch_name,
+                        copy_validate_result.resolved_path,
+                    ):
+                        compilation_errors.append(
+                            f"Failed to copy artifact for {board.board_name}"
+                        )
+                        print(
+                            red_text(
+                                f"ERROR: Failed to copy build artifact for {board.board_name}"
+                            )
+                        )
+                        return 1
+
+    # Report results
+    elapsed_time = time.time() - start_time
+    time_str = format_elapsed_time(elapsed_time)
+
+    if compilation_errors:
+        print(
+            f"\nCompilation finished in {time_str} with {len(compilation_errors)} error(s):"
+        )
+        for error in compilation_errors:
+            print(f"  - {error}")
+        if failed_example_names:
+            print("")
+            print(red_text(f"ERROR! There were {len(failed_example_names)} failures:"))
+            # Sort for stable output
+            for name in sorted(failed_example_names):
+                # print(f"  {name}")
+                # same but in red
+                print(red_text(f"  {name}"))
+            print("")
+        if stopped_early:
+            print(
+                yellow_text(
+                    f"⚠️  Compilation stopped early after {len(failed_example_names)} failures (--max-failures={config.max_failures})"
+                )
+            )
+            print("")
+        return 1
+    else:
+        print(f"\nAll compilations completed successfully in {time_str}")
+
+        # Write build info to file if requested
+        if config.build_info and boards and examples:
+            from ci.compiler.path_manager import board_build_dir
+
+            board_name = boards[0].board_name
+            example_name = examples[0]
+            # Build info is generated per-example at
+            # .build/fbuild/<board>/build_info_<example>.json
+            build_info_path = (
+                board_build_dir(board_name) / f"build_info_{example_name}.json"
+            )
+
+            if not _copy_requested_build_info(build_info_path, config.build_info):
+                return 1
+
+        return 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(1)
+    except KeyboardInterrupt:  # noqa: KBI002 - top-level handler, just exit cleanly
+        print("Ctrl-c pressed, exiting...")
+        sys.exit(130)
